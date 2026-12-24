@@ -25,10 +25,6 @@ prepare() {
   LATEST_TAG=$(git describe --tags --abbrev=0)
   git checkout "$LATEST_TAG"
   patch -Np1 -i "$srcdir/max_fps.patch"
-
-  if ! grep -q "throttle.c" meson.build src/meson.build 2>/dev/null; then
-    find . -name "meson.build" -exec grep -l "client.c" {} + | xargs sed -i "s|'src/manage/client.c'|'src/manage/client.c', 'src/manage/throttle.c'|g; s|'manage/client.c'|'manage/client.c', 'manage/throttle.c'|g"
-  fi
 }
 
 pkgver() {

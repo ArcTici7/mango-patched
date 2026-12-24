@@ -26,7 +26,7 @@ depends=(
   wayland-protocols xcb-proto xcb-util xcb-util-errors xcb-util-image
   xcb-util-keysyms xcb-util-renderutil xcb-util-wm xorg-xwayland
 )
-makedepends=(cmake git glaze meson ninja pkgconf python xorgproto)
+makedepends=(cmake git glaze ninja pkgconf python xorgproto)
 optdepends=(
   'uwsm: for the uwsm session entry'
 )
@@ -70,11 +70,6 @@ build() {
   local name
   for name in "${_libs[@]}" Hyprland "${_extras[@]}"; do
     msg2 "Building $name"
-    if [[ $name == hyprland-protocols ]]; then
-      meson setup "$name/build" "$name" --prefix="$_prefix"
-      meson install -C "$name/build"
-      continue
-    fi
     cmake -S "$name" -B "$name/build" -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX="$_prefix" \

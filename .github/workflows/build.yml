@@ -19,12 +19,14 @@ jobs:
 
       - name: Check if upstream tag changed
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          pacman -Sy --noconfirm curl jq
-          UPSTREAM_VER=$(curl -s https://github.com/repos/${{ github.repository }}/releases/tags/latest | jq -r .tag_name | sed 's/^v//')
+          pacman -Sy --noconfirm github-cli jq
+          UPSTREAM_VER=$(gh api repos/mangowm/mango/releases/latest --jq .tag_name | sed 's/^v//')
           echo "upstream_ver=$UPSTREAM_VER" >> $GITHUB_OUTPUT
 
-          CURRENT_ASSETS=$(curl -s "https://github.com{{ github.repository }}/releases/tags/latest" | jq -r '.assets[].name // empty')
+          CURRENT_ASSETS=$(gh api repos/${{ github.repository }}/releases/tags/latest --jq '.assets[].name' 2>/dev/null || true)
           if echo "$CURRENT_ASSETS" | grep -q "mangowm-patched-${UPSTREAM_VER}-"; then
             echo "needs_build=false" >> $GITHUB_OUTPUT
           else
@@ -54,7 +56,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pacman -S --noconfirm github-cli
           gh release delete-asset latest --yes $(gh release view latest --json assets -q '.assets[].name' 2>/dev/null) 2>/dev/null || true
 
       - name: Publish to GitHub Releases

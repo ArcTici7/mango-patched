@@ -1,0 +1,402 @@
+diff --git a/src/config/lua/bindings/LuaBindingsInternal.hpp b/src/config/lua/bindings/LuaBindingsInternal.hpp
+index 86750d4..0b614b2 100644
+--- a/src/config/lua/bindings/LuaBindingsInternal.hpp
++++ b/src/config/lua/bindings/LuaBindingsInternal.hpp
+@@ -106,6 +106,7 @@ namespace Config::Lua::Bindings::Internal {
+         {"stay_focused", []() -> ILuaConfigValue* { return new CLuaConfigBool(false); }, WE::WINDOW_RULE_EFFECT_STAY_FOCUSED},
+         {"confine_pointer", []() -> ILuaConfigValue* { return new CLuaConfigBool(false); }, WE::WINDOW_RULE_EFFECT_CONFINE_POINTER},
+         {"no_xdg_drags", []() -> ILuaConfigValue* { return new CLuaConfigBool(false); }, WE::WINDOW_RULE_EFFECT_NO_XDG_DRAGS},
++        {"max_fps", []() -> ILuaConfigValue* { return new CLuaConfigInt(0, 0, 1000); }, WE::WINDOW_RULE_EFFECT_MAX_FPS},
+         {"tonemap", []() -> ILuaConfigValue* { return new CLuaConfigString(STRVAL_EMPTY); }, WE::WINDOW_RULE_EFFECT_TONEMAP},
+     };
+ 
+diff --git a/src/desktop/rule/windowRule/WindowRule.cpp b/src/desktop/rule/windowRule/WindowRule.cpp
+index 805d407..6b3fb2e 100644
+--- a/src/desktop/rule/windowRule/WindowRule.cpp
++++ b/src/desktop/rule/windowRule/WindowRule.cpp
+@@ -301,6 +301,7 @@ static std::expected<WindowRuleEffectValue, std::string> parseWindowRuleEffect(C
+             return 1;
+         };
+ 
++        case WINDOW_RULE_EFFECT_MAX_FPS:
+         case WINDOW_RULE_EFFECT_NOCLOSEFOR:
+         case WINDOW_RULE_EFFECT_BORDER_SIZE: {
+             auto parsed = parseInt(EFFECT_NAME, raw);
+diff --git a/src/desktop/rule/windowRule/WindowRuleApplicator.cpp b/src/desktop/rule/windowRule/WindowRuleApplicator.cpp
+index b198ae4..21e8f69 100644
+--- a/src/desktop/rule/windowRule/WindowRuleApplicator.cpp
++++ b/src/desktop/rule/windowRule/WindowRuleApplicator.cpp
+@@ -68,6 +68,7 @@ std::unordered_set<CWindowRuleEffectContainer::storageType> CWindowRuleApplicato
+                                std::pair{std::ref(m_noScreenShare), [this] { return noScreenShareEffect(); }},
+                                std::pair{std::ref(m_noVRR), [this] { return noVRREffect(); }},
+                                std::pair{std::ref(m_noAutoHDR), [this] { return noAutoHDREffect(); }},
++                               std::pair{std::ref(m_maxFps), [this] { return maxFpsEffect(); }},
+                                std::pair{std::ref(m_persistentSize), [this] { return persistentSizeEffect(); }},
+                                std::pair{std::ref(m_stayFocused), [this] { return stayFocusedEffect(); }},
+                                std::pair{std::ref(m_idleInhibitMode), [this] { return idleInhibitModeEffect(); }},
+@@ -402,6 +403,11 @@ CWindowRuleApplicator::SRuleResult CWindowRuleApplicator::applyDynamicRule(const
+                 m_noAutoHDR.second |= rule->getPropertiesMask();
+                 break;
+             }
++            case WINDOW_RULE_EFFECT_MAX_FPS: {
++                m_maxFps.first.set(std::get<int64_t>(value), Types::PRIORITY_WINDOW_RULE);
++                m_maxFps.second |= rule->getPropertiesMask();
++                break;
++            }
+             case WINDOW_RULE_EFFECT_STAY_FOCUSED: {
+                 m_stayFocused.first.set(std::get<bool>(value), Types::PRIORITY_WINDOW_RULE);
+                 m_stayFocused.second |= rule->getPropertiesMask();
+diff --git a/src/desktop/rule/windowRule/WindowRuleApplicator.hpp b/src/desktop/rule/windowRule/WindowRuleApplicator.hpp
+index ed97315..8d21aad 100644
+--- a/src/desktop/rule/windowRule/WindowRuleApplicator.hpp
++++ b/src/desktop/rule/windowRule/WindowRuleApplicator.hpp
+@@ -127,6 +127,7 @@ namespace Desktop::Rule {
+         DEFINE_PROP(Config::INTEGER, borderSize, {std::string("general:border_size") COMMA sc<Config::INTEGER>(0) COMMA std::nullopt}, WINDOW_RULE_EFFECT_BORDER_SIZE)
+         DEFINE_PROP(Config::INTEGER, rounding, {std::string("decoration:rounding") COMMA sc<Config::INTEGER>(0) COMMA std::nullopt}, WINDOW_RULE_EFFECT_ROUNDING)
+         DEFINE_PROP(Config::INTEGER, tonemap, 1, WINDOW_RULE_EFFECT_TONEMAP)
++        DEFINE_PROP(Config::INTEGER, maxFps, 0, WINDOW_RULE_EFFECT_MAX_FPS)
+ 
+         DEFINE_PROP(Config::FLOAT, roundingPower, {std::string("decoration:rounding_power")}, WINDOW_RULE_EFFECT_ROUNDING_POWER)
+         DEFINE_PROP(Config::FLOAT, scrollMouse, {std::string("input:scroll_factor")}, WINDOW_RULE_EFFECT_SCROLL_MOUSE)
+diff --git a/src/desktop/rule/windowRule/WindowRuleEffectContainer.cpp b/src/desktop/rule/windowRule/WindowRuleEffectContainer.cpp
+index 366a8c9..3771a44 100644
+--- a/src/desktop/rule/windowRule/WindowRuleEffectContainer.cpp
++++ b/src/desktop/rule/windowRule/WindowRuleEffectContainer.cpp
+@@ -71,12 +71,13 @@ static const std::vector<std::string> EFFECT_STRINGS = {
+     "stay_focused",           //
+     "confine_pointer",        //
+     "no_xdg_drags",           //
++    "max_fps",                //
+     "__internal_last_static", //
+ };
+ 
+ // This is here so that if we change the rules, we get reminded to update
+ // the strings.
+-static_assert(WINDOW_RULE_EFFECT_LAST_STATIC == 61);
++static_assert(WINDOW_RULE_EFFECT_LAST_STATIC == 62);
+ 
+ CWindowRuleEffectContainer::CWindowRuleEffectContainer() : IEffectContainer<eWindowRuleEffect>(std::vector<std::string>{EFFECT_STRINGS}) {
+     ;
+diff --git a/src/desktop/rule/windowRule/WindowRuleEffectContainer.hpp b/src/desktop/rule/windowRule/WindowRuleEffectContainer.hpp
+index 8c7831d..5ec42bb 100644
+--- a/src/desktop/rule/windowRule/WindowRuleEffectContainer.hpp
++++ b/src/desktop/rule/windowRule/WindowRuleEffectContainer.hpp
+@@ -72,6 +72,7 @@ namespace Desktop::Rule {
+         WINDOW_RULE_EFFECT_STAY_FOCUSED,
+         WINDOW_RULE_EFFECT_CONFINE_POINTER,
+         WINDOW_RULE_EFFECT_NO_XDG_DRAGS,
++        WINDOW_RULE_EFFECT_MAX_FPS,
+ 
+         WINDOW_RULE_EFFECT_LAST_STATIC,
+     };
+diff --git a/src/managers/screenshare/ScreenshareManager.cpp b/src/managers/screenshare/ScreenshareManager.cpp
+index dc74b89..b091550 100644
+--- a/src/managers/screenshare/ScreenshareManager.cpp
++++ b/src/managers/screenshare/ScreenshareManager.cpp
+@@ -245,6 +245,14 @@ CScreenshareManager::SOutputCopyFBState CScreenshareManager::outputCopyFBState(P
+     return state;
+ }
+ 
++bool CScreenshareManager::isWindowBeingCaptured(PHLWINDOW window) const {
++    const bool DIRECT = std::ranges::any_of(m_sessions, [&](const auto& session) {
++        return session && session->isActive() && session->m_sharing && session->m_type == SHARE_WINDOW && session->m_window.lock() == window;
++    });
++
++    return DIRECT || needsWorkspaceCaptureSnapshot(window);
++}
++
+ bool CScreenshareManager::needsWorkspaceCaptureSnapshot(PHLWINDOW window) const {
+     if (!window || !window->mapped() || window->isHidden() || (window->m_ruleApplicator && window->m_ruleApplicator->noScreenShare().valueOrDefault()))
+         return false;
+diff --git a/src/managers/screenshare/ScreenshareManager.hpp b/src/managers/screenshare/ScreenshareManager.hpp
+index fa1eabd..a0c0c83 100644
+--- a/src/managers/screenshare/ScreenshareManager.hpp
++++ b/src/managers/screenshare/ScreenshareManager.hpp
+@@ -247,6 +247,7 @@ namespace Screenshare {
+         bool                    outputNeedsCopyFB(PHLMONITOR monitor);
+         SOutputCopyFBState      outputCopyFBState(PHLMONITOR monitor);
+         bool                    needsWorkspaceCaptureSnapshot(PHLWINDOW window) const;
++        bool                    isWindowBeingCaptured(PHLWINDOW window) const;
+ 
+       private:
+         std::vector<WP<CScreenshareSession>> m_sessions;
+diff --git a/src/protocols/core/Compositor.cpp b/src/protocols/core/Compositor.cpp
+index f3fa66e..759b2f1 100644
+--- a/src/protocols/core/Compositor.cpp
++++ b/src/protocols/core/Compositor.cpp
+@@ -216,6 +216,10 @@ CWLSurfaceResource::CWLSurfaceResource(SP<CWlSurface> resource_) : m_resource(re
+             return;
+         }
+ 
++        if (!m_throttle)
++            m_throttle = makeUnique<CBufferThrottle>(m_self);
++        m_throttle->onStateCommit(state);
++
+         scheduleState(state);
+     });
+ 
+diff --git a/src/protocols/core/Compositor.hpp b/src/protocols/core/Compositor.hpp
+index 2f71d25..80630b1 100644
+--- a/src/protocols/core/Compositor.hpp
++++ b/src/protocols/core/Compositor.hpp
+@@ -24,6 +24,7 @@
+ #include "../../helpers/cm/ColorManagement.hpp"
+ #include "../types/SurfaceRole.hpp"
+ #include "../types/SurfaceState.hpp"
++#include "../types/BufferThrottle.hpp"
+ 
+ class CWLOutputResource;
+ class CWLSurfaceResource;
+@@ -106,6 +107,7 @@ class CWLSurfaceResource {
+     SSurfaceState                          m_current;
+     SSurfaceState                          m_pending;
+     CSurfaceStateQueue                     m_stateQueue;
++    UP<CBufferThrottle>                    m_throttle; // max_fps window rule
+ 
+     WP<CWLSurfaceResource>                 m_self;
+     WP<Desktop::View::CWLSurface>          m_hlSurface;
+diff --git a/src/protocols/types/BufferPacer.hpp b/src/protocols/types/BufferPacer.hpp
+new file mode 100644
+index 0000000..a83581c
+--- /dev/null
++++ b/src/protocols/types/BufferPacer.hpp
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include <chrono>
++
++// Deadline pacing for one surface. A buffer may go up to an eighth of an
++// interval early, and the next deadline is counted from the previous one, so
++// early arrivals don't raise the average rate above the cap.
++struct SBufferPacer {
++    using clock = std::chrono::steady_clock;
++
++    clock::time_point nextDue = {};
++
++    bool              isOpen(clock::time_point now, clock::duration interval) const {
++        return now + interval / 8 >= nextDue;
++    }
++
++    void consume(clock::time_point now, clock::duration interval) {
++        nextDue = (nextDue > now ? nextDue : now) + interval;
++    }
++};
+diff --git a/src/protocols/types/BufferThrottle.cpp b/src/protocols/types/BufferThrottle.cpp
+new file mode 100644
+index 0000000..149a242
+--- /dev/null
++++ b/src/protocols/types/BufferThrottle.cpp
+@@ -0,0 +1,154 @@
++#include "BufferThrottle.hpp"
++
++#include "../core/Compositor.hpp"
++#include "../core/Subcompositor.hpp"
++#include "../../desktop/state/FocusState.hpp"
++#include "../../desktop/view/window/Window.hpp"
++#include "../../workspace/HLWorkspace.hpp"
++#include "../../managers/eventLoop/EventLoopManager.hpp"
++#include "../../managers/eventLoop/EventLoopTimer.hpp"
++#include "../../managers/screenshare/ScreenshareManager.hpp"
++
++#include <algorithm>
++#include <utility>
++
++// Past this many held states everything is released, to bound memory.
++static constexpr size_t MAX_HELD = 16;
++// Longest sleep while holding, so focus or workspace changes are noticed soon.
++static constexpr auto RECHECK = std::chrono::milliseconds(16);
++
++CBufferThrottle::CBufferThrottle(WP<CWLSurfaceResource> surface) : m_surface(std::move(surface)) {}
++
++CBufferThrottle::~CBufferThrottle() {
++    if (m_timer && g_pEventLoopManager)
++        g_pEventLoopManager->removeTimer(m_timer);
++}
++
++// Minimum time between buffers, or nullopt for no limit.
++std::optional<SBufferPacer::clock::duration> CBufferThrottle::interval() const {
++    if (!m_surface)
++        return std::nullopt;
++
++    SP<CWLSurfaceResource> root = m_surface.lock();
++
++    if (root->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++        const auto SUB = sc<CSubsurfaceRole*>(root->m_role.get())->m_subsurface.lock();
++        // synchronized subsurfaces follow their parent's commits
++        if (!SUB || SUB->m_sync)
++            return std::nullopt;
++        root = SUB->t1Parent();
++    }
++
++    if (!root || !root->m_mapped || !root->m_hlSurface)
++        return std::nullopt;
++
++    const auto WINDOW = Desktop::View::CWindow::fromView(root->m_hlSurface->view());
++    if (!WINDOW || !WINDOW->mapped())
++        return std::nullopt;
++
++    const auto FPS = WINDOW->m_ruleApplicator->maxFps().valueOrDefault();
++    if (FPS <= 0)
++        return std::nullopt;
++
++    if (Desktop::focusState()->window() == WINDOW && WINDOW->m_workspace && WINDOW->m_workspace->visible())
++        return std::nullopt;
++
++    if (Screenshare::mgr() && Screenshare::mgr()->isWindowBeingCaptured(WINDOW))
++        return std::nullopt;
++
++    return std::chrono::duration_cast<SBufferPacer::clock::duration>(std::chrono::seconds(1)) / FPS;
++}
++
++void CBufferThrottle::onStateCommit(const WP<SSurfaceState>& state) {
++    if (!state || !state->updated.bits.buffer || !state->buffer)
++        return;
++
++    pruneHeld();
++
++    // Nothing may be unlocked from here: the caller still has to schedule this
++    // state, and processing the queue now could free it. Releases go through
++    // the timer, and until then the state waits behind the held ones.
++    const auto INTERVAL = interval();
++    if (!INTERVAL) {
++        if (!m_held.empty())
++            armTimer(std::chrono::milliseconds(1));
++        return;
++    }
++
++    const auto NOW = SBufferPacer::clock::now();
++
++    // a client already pacing itself passes without delay
++    if (m_held.empty() && m_pacer.isOpen(NOW, *INTERVAL)) {
++        m_pacer.consume(NOW, *INTERVAL);
++        return;
++    }
++
++    if (m_held.size() >= MAX_HELD) {
++        m_flush = true;
++        armTimer(std::chrono::milliseconds(1));
++        return;
++    }
++
++    m_surface->m_stateQueue.lock(state, LOCK_REASON_MAXFPS);
++    m_held.emplace_back(state);
++
++    armPaced(*INTERVAL);
++}
++
++void CBufferThrottle::onTimer() {
++    pruneHeld();
++
++    const bool FLUSH = std::exchange(m_flush, false);
++
++    if (m_held.empty())
++        return;
++
++    const auto INTERVAL = interval();
++    if (!INTERVAL || FLUSH) {
++        releaseAll();
++        return;
++    }
++
++    const auto NOW = SBufferPacer::clock::now();
++    if (m_pacer.isOpen(NOW, *INTERVAL)) {
++        m_pacer.consume(NOW, *INTERVAL);
++        releaseOldest();
++    }
++
++    if (!m_held.empty())
++        armPaced(*INTERVAL);
++}
++
++void CBufferThrottle::releaseOldest() {
++    if (m_held.empty() || !m_surface)
++        return;
++
++    const auto STATE = m_held.front();
++    m_held.pop_front();
++    m_surface->m_stateQueue.unlock(STATE, LOCK_REASON_MAXFPS);
++}
++
++void CBufferThrottle::releaseAll() {
++    while (!m_held.empty() && m_surface) {
++        releaseOldest();
++    }
++}
++
++// A null buffer commit clears the queue, taking held states with it.
++void CBufferThrottle::pruneHeld() {
++    std::erase_if(m_held, [](const auto& state) { return !state; });
++}
++
++// Wake when the pacer next opens, but never sleep past RECHECK.
++void CBufferThrottle::armPaced(SBufferPacer::clock::duration interval) {
++    const auto UNTIL = m_pacer.nextDue - interval / 8 - SBufferPacer::clock::now();
++    armTimer(std::clamp<SBufferPacer::clock::duration>(UNTIL, std::chrono::milliseconds(1), RECHECK));
++}
++
++void CBufferThrottle::armTimer(SBufferPacer::clock::duration delay) {
++    if (!m_timer) {
++        m_timer = makeShared<CEventLoopTimer>(delay, [this](SP<CEventLoopTimer> self, void* data) { onTimer(); }, nullptr);
++        g_pEventLoopManager->addTimer(m_timer);
++    } else
++        m_timer->updateTimeout(delay);
++}
+diff --git a/src/protocols/types/BufferThrottle.hpp b/src/protocols/types/BufferThrottle.hpp
+new file mode 100644
+index 0000000..fbf5543
+--- /dev/null
++++ b/src/protocols/types/BufferThrottle.hpp
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include "../../helpers/memory/Memory.hpp"
++#include "BufferPacer.hpp"
++#include "SurfaceState.hpp"
++#include <deque>
++#include <optional>
++
++class CWLSurfaceResource;
++
++class CEventLoopTimer;
++
++// Buffer pacing for windows with a max_fps window rule.
++//
++// While such a window is unfocused or not visible, states carrying a buffer are
++// locked in the surface's state queue and released max_fps times a second. A
++// client that ignores frame callbacks runs out of buffers and has to wait.
++class CBufferThrottle {
++  public:
++    explicit CBufferThrottle(WP<CWLSurfaceResource> surface);
++    ~CBufferThrottle();
++
++    void onStateCommit(const WP<SSurfaceState>& state);
++
++  private:
++    WP<CWLSurfaceResource>                       m_surface;
++    std::deque<WP<SSurfaceState>>                m_held; // oldest first
++    SBufferPacer                                 m_pacer;
++    bool                                         m_flush = false; // hit the held limit
++    SP<CEventLoopTimer>                          m_timer;
++
++    std::optional<SBufferPacer::clock::duration> interval() const;
++    void                                         onTimer();
++    void                                         releaseOldest();
++    void                                         releaseAll();
++    void                                         pruneHeld();
++    void                                         armPaced(SBufferPacer::clock::duration interval);
++    void                                         armTimer(SBufferPacer::clock::duration delay);
++};
+diff --git a/src/protocols/types/SurfaceState.hpp b/src/protocols/types/SurfaceState.hpp
+index b95ab27..c4e26e2 100644
+--- a/src/protocols/types/SurfaceState.hpp
++++ b/src/protocols/types/SurfaceState.hpp
+@@ -18,7 +18,8 @@ enum eLockReason : uint8_t {
+     LOCK_REASON_NONE  = 0,
+     LOCK_REASON_FENCE = 1 << 0,
+     LOCK_REASON_FIFO  = 1 << 1,
+-    LOCK_REASON_TIMER = 1 << 2
++    LOCK_REASON_TIMER = 1 << 2,
++    LOCK_REASON_MAXFPS = 1 << 3
+ };
+ 
+ inline eLockReason operator|(eLockReason a, eLockReason b) {

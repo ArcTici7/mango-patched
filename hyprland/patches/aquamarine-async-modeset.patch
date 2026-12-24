@@ -1,0 +1,18 @@
+diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
+index 350dd95..01a3531 100644
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -601,8 +601,12 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+     uint32_t flags = data.flags;
+     if (data.test)
+         flags |= DRM_MODE_ATOMIC_TEST_ONLY;
+-    if (data.modeset)
++    if (data.modeset) {
+         flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
++        // The kernel rejects a modeset as an async flip with EINVAL, and every
++        // retry is another modeset, so the screen freezes. This frame syncs.
++        flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
++    }
+     if (!data.blocking && !data.test)
+         flags |= DRM_MODE_ATOMIC_NONBLOCK;
+ 

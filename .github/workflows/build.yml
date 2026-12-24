@@ -1,0 +1,69 @@
+name: Build Patched MangoWM Repo (CachyOS)
+
+on:
+  schedule:
+    - cron: '0 6 */2 * *' # Runs every 2 days at 06:00 UTC
+  workflow_dispatch:      # Manual trigger anytime
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: cachyos/cachyos-v3:latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Check if upstream tag changed
+        id: check
+        run: |
+          pacman -Sy --noconfirm curl jq
+          UPSTREAM_VER=$(curl -s https://github.com/repos/${{ github.repository }}/releases/tags/latest | jq -r .tag_name | sed 's/^v//')
+          echo "upstream_ver=$UPSTREAM_VER" >> $GITHUB_OUTPUT
+
+          CURRENT_ASSETS=$(curl -s "https://github.com{{ github.repository }}/releases/tags/latest" | jq -r '.assets[].name // empty')
+          if echo "$CURRENT_ASSETS" | grep -q "mangowm-patched-${UPSTREAM_VER}-"; then
+            echo "needs_build=false" >> $GITHUB_OUTPUT
+          else
+            echo "needs_build=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Update CachyOS container and setup builder
+        if: steps.check.outputs.needs_build == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git meson ninja sudo
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          chown -R builder:builder .
+
+      - name: Build patched MangoWM package
+        if: steps.check.outputs.needs_build == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          sudo -u builder makepkg -s --noconfirm
+
+      - name: Generate pacman repository database
+        if: steps.check.outputs.needs_build == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          repo-add my-mango.db.tar.gz mangowm-patched-*.pkg.tar.zst
+
+      - name: Delete old assets from latest release
+        if: steps.check.outputs.needs_build == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pacman -S --noconfirm github-cli
+          gh release delete-asset latest --yes $(gh release view latest --json assets -q '.assets[].name' 2>/dev/null) 2>/dev/null || true
+
+      - name: Publish to GitHub Releases
+        if: steps.check.outputs.needs_build == 'true' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: MangoWM Latest (max_fps patched)
+          files: |
+            mangowm-patched-*.pkg.tar.zst
+            my-mango.db*
+            my-mango.files*

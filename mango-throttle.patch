@@ -1,0 +1,268 @@
+diff --git a/include/mango/config/parse.h b/include/mango/config/parse.h
+index 98f95d2..ee836ea 100644
+--- a/include/mango/config/parse.h
++++ b/include/mango/config/parse.h
+@@ -184,6 +184,7 @@ typedef struct {
+ 	int32_t idleinhibit_when_focus;
+ 	int32_t vrr_only_fullscreen;
+ 	int32_t force_render;
++	int32_t max_fps;
+ 	int32_t activation_bypass;
+ 	char *monitor;
+ 	int32_t offsetx;
+diff --git a/include/mango/manage/client.h b/include/mango/manage/client.h
+index b359013..9550bef 100644
+--- a/include/mango/manage/client.h
++++ b/include/mango/manage/client.h
+@@ -130,7 +130,7 @@ struct Client {
+ 	int32_t isfloating, stayfocused, isurgent, isfullscreen, isfakefullscreen,
+ 		need_float_size_reduce, isminimized, isoverlay, no_size_hint,
+ 		ignore_maximize, ignore_minimize, idleinhibit_when_focus,
+-		vrr_only_fullscreen, force_render, activation_bypass;
++		vrr_only_fullscreen, force_render, activation_bypass, max_fps;
+ 	int32_t ismaximizescreen;
+ 	int32_t overview_backup_bw;
+ 	int32_t fullscreen_backup_x, fullscreen_backup_y, fullscreen_backup_w,
+diff --git a/include/mango/manage/throttle.h b/include/mango/manage/throttle.h
+new file mode 100644
+index 0000000..d252186
+--- /dev/null
++++ b/include/mango/manage/throttle.h
+@@ -0,0 +1,4 @@
++#pragma once
++
++void throttle_init(void);
++void throttle_finish(void);
+diff --git a/src/config/option_defs.c b/src/config/option_defs.c
+index 3750252..d3f2983 100644
+--- a/src/config/option_defs.c
++++ b/src/config/option_defs.c
+@@ -1609,6 +1609,7 @@ bool parse_option(Config *config, char *key, char *value, int line_number) {
+ 		rule->idleinhibit_when_focus = -1;
+ 		rule->vrr_only_fullscreen = -1;
+ 		rule->force_render = -1;
++		rule->max_fps = -1;
+ 		rule->activation_bypass = -1;
+ 		rule->isterm = -1;
+ 		rule->allow_csd = -1;
+@@ -1730,6 +1731,8 @@ bool parse_option(Config *config, char *key, char *value, int line_number) {
+ 					rule->idleinhibit_when_focus = atoi(val);
+ 				} else if (strcmp(key, "vrr_only_fullscreen") == 0) {
+ 					rule->vrr_only_fullscreen = atoi(val);
++				} else if (strcmp(key, "max_fps") == 0) {
++					rule->max_fps = atoi(val);
+ 				} else if (strcmp(key, "force_render") == 0) {
+ 					rule->force_render = atoi(val);
+ 				} else if (strcmp(key, "activation_bypass") == 0) {
+diff --git a/src/main.c b/src/main.c
+index 66f1361..64a1654 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -27,6 +27,7 @@
+ #include "mango/layout/arrange.h"
+ #include "mango/manage/misc.h"
+ #include "mango/manage/monitor.h"
++#include "mango/manage/throttle.h"
+ #include "wlr/util/box.h"
+ #include <fcntl.h>
+ #include <getopt.h>
+@@ -257,6 +258,7 @@ void cleanup(void) {
+ 		kill(-server.child_pid, SIGTERM);
+ 		waitpid(server.child_pid, NULL, 0);
+ 	}
++	throttle_finish();
+ 	wlr_xcursor_manager_destroy(server.cursor_manager);
+ 
+ 	keyboard_group_destroy(&server.keyboard_group->destroy, NULL);
+@@ -619,6 +621,7 @@ void setup(void) {
+ 	 * without compositor approval, see the setsel() function. */
+ 	server.compositor =
+ 		wlr_compositor_create(server.display, 6, server.renderer);
++	throttle_init();
+ 	wlr_export_dmabuf_manager_v1_create(server.display);
+ 	wlr_screencopy_manager_v1_create(server.display);
+ 	wlr_ext_output_image_capture_source_manager_v1_create(server.display, 1);
+diff --git a/src/manage/client.c b/src/manage/client.c
+index 3d76607..6549b10 100644
+--- a/src/manage/client.c
++++ b/src/manage/client.c
+@@ -1558,6 +1558,7 @@ void reset_fixed_rule_properties(Client *c) {
+ 	c->idleinhibit_when_focus = 0;
+ 	c->vrr_only_fullscreen = 0;
+ 	c->force_render = 0;
++	c->max_fps = 0;
+ 	c->activation_bypass = 0;
+ 	c->no_blur = 0;
+ 	c->allow_shortcuts_inhibit = SHORTCUTS_INHIBIT_ENABLE;
+@@ -1593,6 +1594,7 @@ void apply_fixed_rule_properties(Client *c, const ConfigWinRule *r) {
+ 	APPLY_INT_PROP(c, r, idleinhibit_when_focus);
+ 	APPLY_INT_PROP(c, r, vrr_only_fullscreen);
+ 	APPLY_INT_PROP(c, r, force_render);
++	APPLY_INT_PROP(c, r, max_fps);
+ 	APPLY_INT_PROP(c, r, activation_bypass);
+ 	APPLY_INT_PROP(c, r, no_blur);
+ 	APPLY_INT_PROP(c, r, allow_shortcuts_inhibit);
+diff --git a/src/manage/throttle.c b/src/manage/throttle.c
+new file mode 100644
+index 0000000..605febe
+--- /dev/null
++++ b/src/manage/throttle.c
+@@ -0,0 +1,158 @@
++/* Buffer pacing for windows with a max_fps window rule.
++ *
++ * While such a window is unfocused, or not on a visible tag, its commits that
++ * carry a buffer are held and released max_fps times a second. A client that
++ * ignores frame callbacks (immediate mode) then runs out of buffers and waits.
++ * The focused, visible window and windows without the rule are never held. */
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <time.h>
++
++#include <wlr/types/wlr_compositor.h>
++
++#include "mango/common/server.h"
++#include "mango/manage/client.h"
++#include "mango/manage/monitor.h"
++#include "mango/manage/throttle.h"
++
++#define TICK_MS 4
++/* Past this many held commits everything is released, to bound memory. */
++#define MAX_HELD 16
++
++struct paced_surface {
++	struct wlr_surface *surface;
++	uint32_t held[MAX_HELD]; /* oldest first */
++	int count;
++	int64_t last_release_ns;
++	struct wl_listener client_commit;
++	struct wl_listener destroy;
++	struct wl_list link;
++};
++
++static struct wl_list surfaces;
++static struct wl_listener new_surface_listener;
++static struct wl_event_source *timer;
++static bool timer_armed;
++
++static int64_t now_ns(void) {
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
++}
++
++/* Minimum time between buffers, or 0 for no limit. */
++static int64_t interval_ns(struct wlr_surface *surface) {
++	struct wlr_surface *root = wlr_surface_get_root_surface(surface);
++	Client *c = NULL;
++	toplevel_from_wlr_surface(root, &c, NULL);
++	if (!c || c->max_fps <= 0 || c->iskilling || !c->mon ||
++		client_surface(c) != root)
++		return 0;
++	bool focused = server.selected_monitor && server.selected_monitor->sel == c;
++	if (focused && VISIBLEON(c, c->mon))
++		return 0;
++	return 1000000000 / c->max_fps;
++}
++
++/* An eighth of an interval early is allowed, so a client already running at
++ * the limit is not pushed to the next slot. */
++static bool slot_open(const struct paced_surface *p, int64_t interval) {
++	return now_ns() - p->last_release_ns >= interval - interval / 8;
++}
++
++static void release_oldest(struct paced_surface *p) {
++	uint32_t seq = p->held[0];
++	p->count--;
++	for (int i = 0; i < p->count; i++)
++		p->held[i] = p->held[i + 1];
++	p->last_release_ns = now_ns();
++	wlr_surface_unlock_cached(p->surface, seq);
++}
++
++static int throttle_handle_timer(void *data) {
++	bool waiting = false;
++	struct paced_surface *p;
++	wl_list_for_each(p, &surfaces, link) {
++		if (p->count == 0)
++			continue;
++		int64_t interval = interval_ns(p->surface);
++		if (interval == 0) {
++			while (p->count > 0)
++				release_oldest(p);
++		} else if (slot_open(p, interval)) {
++			release_oldest(p);
++		}
++		waiting = waiting || p->count > 0;
++	}
++	timer_armed = waiting;
++	if (waiting)
++		wl_event_source_timer_update(timer, TICK_MS);
++	return 0;
++}
++
++static void throttle_handle_client_commit(struct wl_listener *listener, void *data) {
++	struct paced_surface *p = wl_container_of(listener, p, client_commit);
++	struct wlr_surface *surface = p->surface;
++	if (!(surface->pending.committed & WLR_SURFACE_STATE_BUFFER) ||
++		!surface->pending.buffer)
++		return;
++	int64_t interval = interval_ns(surface);
++	if (interval == 0)
++		return;
++	/* A client pacing itself passes without delay. */
++	if (p->count == 0 && slot_open(p, interval)) {
++		p->last_release_ns = now_ns();
++		return;
++	}
++	if (p->count == MAX_HELD) {
++		while (p->count > 0)
++			release_oldest(p);
++		return;
++	}
++	p->held[p->count++] = wlr_surface_lock_pending(surface);
++	if (!timer_armed) {
++		timer_armed = true;
++		wl_event_source_timer_update(timer, TICK_MS);
++	}
++}
++
++static void forget(struct paced_surface *p) {
++	wl_list_remove(&p->client_commit.link);
++	wl_list_remove(&p->destroy.link);
++	wl_list_remove(&p->link);
++	free(p);
++}
++
++static void throttle_handle_destroy(struct wl_listener *listener, void *data) {
++	struct paced_surface *p = wl_container_of(listener, p, destroy);
++	/* wlroots frees the held state along with the surface. */
++	forget(p);
++}
++
++static void throttle_handle_new_surface(struct wl_listener *listener, void *data) {
++	struct wlr_surface *surface = data;
++	struct paced_surface *p = calloc(1, sizeof(*p));
++	if (!p)
++		return;
++	p->surface = surface;
++	p->client_commit.notify = throttle_handle_client_commit;
++	wl_signal_add(&surface->events.client_commit, &p->client_commit);
++	p->destroy.notify = throttle_handle_destroy;
++	wl_signal_add(&surface->events.destroy, &p->destroy);
++	wl_list_insert(&surfaces, &p->link);
++}
++
++void throttle_init(void) {
++	wl_list_init(&surfaces);
++	timer = wl_event_loop_add_timer(server.event_loop, throttle_handle_timer, NULL);
++	new_surface_listener.notify = throttle_handle_new_surface;
++	wl_signal_add(&server.compositor->events.new_surface, &new_surface_listener);
++}
++
++void throttle_finish(void) {
++	struct paced_surface *p, *tmp;
++	wl_list_for_each_safe(p, tmp, &surfaces, link) forget(p);
++	wl_list_remove(&new_surface_listener.link);
++	wl_event_source_remove(timer);
++}

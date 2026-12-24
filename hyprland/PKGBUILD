@@ -58,6 +58,9 @@ prepare() {
   git -C aquamarine apply "$startdir/patches/aquamarine-async-modeset.patch"
   git -C Hyprland apply "$startdir/patches/hyprland-max-fps.patch"
   git -C Hyprland submodule update --init --recursive
+  # Upstream fix for hyprtoolkit v0.8.0 under GCC 16 (hyprwm/hyprtoolkit#219).
+  sed -i 's/std::expected<SPixelBuffer,/std::expected<Hyprtoolkit::SPixelBuffer,/' \
+    hyprtoolkit/src/screencopy/WaylandScreencopyFrame.cpp
 }
 
 build() {

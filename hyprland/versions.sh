@@ -14,7 +14,8 @@ latest() {
 
 : >versions
 for repo in Hyprland aquamarine hyprutils hyprlang hyprcursor hyprgraphics \
-  hyprwire hyprwayland-scanner hyprland-protocols; do
+  hyprwire hyprwayland-scanner hyprland-protocols hyprtoolkit \
+  hyprland-guiutils xdg-desktop-portal-hyprland; do
   var=${repo^^}
   tag=$(latest "$repo")
   echo "${var//-/_}=$tag" >>versions

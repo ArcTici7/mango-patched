@@ -49,6 +49,9 @@ prepare() {
 }
 
 build() {
+  # Last -march wins, so this holds whatever makepkg.conf says.
+  export CFLAGS="$CFLAGS -march=x86-64-v3" CXXFLAGS="$CXXFLAGS -march=x86-64-v3"
+  echo "CFLAGS: $CFLAGS"
   arch-meson swayfx build \
     --wrap-mode=nodownload \
     -Ddefault_library=static \

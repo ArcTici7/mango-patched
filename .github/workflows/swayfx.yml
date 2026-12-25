@@ -1,0 +1,60 @@
+name: Build Patched SwayFX (CachyOS)
+
+on:
+  schedule:
+    - cron: '30 7 */2 * *' # every 2 days at 07:30 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: swayfx
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: cachyos/cachyos-v3:latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Update container
+        run: pacman -Syu --noconfirm --needed base-devel git github-cli sudo
+
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Check for changes
+        id: check
+        shell: bash
+        env:
+          PKGREL: ${{ github.run_number }}
+        run: |
+          bash swayfx/versions.sh
+          old=$(gh release download swayfx -p build-id -O - 2>/dev/null || true)
+          if [[ "$old" != "$(cat swayfx/build-id)" || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build package
+        if: steps.check.outputs.build == 'true'
+        run: |
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          chown -R builder:builder swayfx
+          cd swayfx
+          sudo -u builder makepkg -s --noconfirm
+          repo-add swayfx-patched.db.tar.gz ./*.pkg.tar.zst
+
+      - name: Publish
+        if: steps.check.outputs.build == 'true'
+        shell: bash
+        run: |
+          cd swayfx
+          gh release view swayfx >/dev/null 2>&1 ||
+            gh release create swayfx --latest=false --title "SwayFX (patched)" --notes "pacman repository"
+          gh release upload swayfx ./*.pkg.tar.zst swayfx-patched.db swayfx-patched.files --clobber
+          # Uploaded last, so a failed publish is retried next run.
+          gh release upload swayfx build-id --clobber

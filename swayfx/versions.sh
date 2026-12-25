@@ -29,7 +29,7 @@ printf '%s\n' "SWAYFX=$swayfx" "SCENEFX=$scenefx" "WLROOTS=$wlroots" "PKGREL=${P
 
 # Needs a freshly synced pacman database.
 # shellcheck disable=SC2016
-system=$(bash -c 'source ./PKGBUILD; printf "%s\n" "${depends[@]}"')
+system=$(bash -c 'source ./PKGBUILD; printf "%s\n" "${depends[@]}"' | grep -vx ttf-font)
 {
   grep -v '^PKGREL=' versions
   cat PKGBUILD

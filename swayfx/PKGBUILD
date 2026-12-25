@@ -1,0 +1,67 @@
+# SwayFX with its own scenefx and wlroots linked in statically, plus any patches
+# in ./patches. Version tags come from ./versions (written by versions.sh).
+source ./versions
+
+pkgname=swayfx-patched
+pkgver=$SWAYFX
+pkgrel=$PKGREL
+pkgdesc='SwayFX with bundled scenefx and wlroots, plus custom patches'
+arch=(x86_64)
+url='https://github.com/WillPower3309/swayfx'
+license=(MIT)
+depends=(cairo gdk-pixbuf2 json-c lcms2 libdisplay-info libdrm libevdev libglvnd
+  libinput libliftoff libxcb libxkbcommon mesa pango pcre2 pixman seatd swaybg
+  systemd-libs ttf-font vulkan-icd-loader wayland xcb-util-errors
+  xcb-util-renderutil xcb-util-wm xorg-xwayland)
+makedepends=(git glslang hwdata meson ninja scdoc vulkan-headers wayland-protocols)
+optdepends=('foot: terminal used by the default config'
+  'wmenu: launcher used by the default config'
+  'xdg-desktop-portal-wlr: screen sharing'
+  'swayidle: idle management' 'swaylock: screen locker')
+provides=("swayfx=$pkgver" sway wlroots-bundled)
+conflicts=(sway swayfx)
+backup=(etc/sway/config)
+options=(!debug !lto)
+source=("swayfx::git+https://github.com/WillPower3309/swayfx.git#tag=$SWAYFX"
+  "scenefx::git+https://github.com/wlrfx/scenefx.git#tag=$SCENEFX"
+  "wlroots::git+https://gitlab.freedesktop.org/wlroots/wlroots.git#tag=$WLROOTS")
+sha256sums=(SKIP SKIP SKIP)
+
+prepare() {
+  # Patch files are picked by name: wlroots-*.patch and scenefx-*.patch go to
+  # those libraries, everything else goes to SwayFX.
+  local p target
+  shopt -s nullglob
+  for p in "$startdir"/patches/*.patch; do
+    case ${p##*/} in
+      wlroots-*) target=wlroots ;;
+      scenefx-*) target=scenefx ;;
+      *) target=swayfx ;;
+    esac
+    echo "Applying ${p##*/} to $target"
+    git -C "$srcdir/$target" apply --verbose "$p"
+  done
+  shopt -u nullglob
+
+  mkdir -p swayfx/subprojects
+  ln -sfn "$srcdir/scenefx" swayfx/subprojects/scenefx
+  ln -sfn "$srcdir/wlroots" swayfx/subprojects/wlroots
+}
+
+build() {
+  arch-meson swayfx build \
+    --wrap-mode=nodownload \
+    -Ddefault_library=static \
+    -Dwerror=false \
+    -Dsd-bus-provider=libsystemd \
+    -Dscenefx:examples=false \
+    -Dwlroots:examples=false \
+    -Dwlroots:xwayland=enabled
+  meson compile -C build
+}
+
+package() {
+  # --skip-subprojects: scenefx and wlroots are already inside the sway binary.
+  meson install -C build --destdir "$pkgdir" --skip-subprojects
+  install -Dm644 swayfx/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

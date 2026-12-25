@@ -1,0 +1,205 @@
+diff --git a/include/sway/commands.h b/include/sway/commands.h
+index d3be9164..34462922 100644
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -180,6 +180,7 @@ sway_cmd cmd_new_float;
+ sway_cmd cmd_new_window;
+ sway_cmd cmd_nop;
+ sway_cmd cmd_opacity;
++sway_cmd cmd_max_fps;
+ sway_cmd cmd_no_focus;
+ sway_cmd cmd_output;
+ sway_cmd cmd_permit;
+diff --git a/include/sway/output.h b/include/sway/output.h
+index 3d1d1ad1..1bc9d9f1 100644
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -76,6 +76,7 @@ struct sway_output {
+ 	struct wl_event_source *repaint_timer;
+ 
+ 	bool allow_tearing;
++	bool adaptive_sync_fullscreen;
+ 	bool hdr;
+ };
+ 
+diff --git a/include/sway/tree/view.h b/include/sway/tree/view.h
+index 420a4376..026a144c 100644
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -122,6 +122,7 @@ struct sway_view {
+ 	} events;
+ 
+ 	int max_render_time; // In milliseconds
++	int max_fps; // Limit while unfocused or hidden, 0 for none
+ 
+ 	enum seat_config_shortcuts_inhibit shortcuts_inhibit;
+ 
+diff --git a/sway/commands.c b/sway/commands.c
+index 9e9adefa..e373ac7f 100644
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -146,6 +146,7 @@ static const struct cmd_handler command_handlers[] = {
+ 	{ "kill", cmd_kill },
+ 	{ "layout", cmd_layout },
+ 	{ "mark", cmd_mark },
++	{ "max_fps", cmd_max_fps },
+ 	{ "max_render_time", cmd_max_render_time },
+ 	{ "move", cmd_move },
+ 	{ "nop", cmd_nop },
+diff --git a/sway/commands/output/adaptive_sync.c b/sway/commands/output/adaptive_sync.c
+index 4ce88f88..dcef8285 100644
+--- a/sway/commands/output/adaptive_sync.c
++++ b/sway/commands/output/adaptive_sync.c
+@@ -12,6 +12,14 @@ struct cmd_results *output_cmd_adaptive_sync(int argc, char **argv) {
+ 		return cmd_results_new(CMD_INVALID, "Missing adaptive_sync argument");
+ 	}
+ 
++	// 2: only while a window on the output is fullscreen
++	if (strcasecmp(argv[0], "fullscreen") == 0) {
++		config->handler_context.output_config->adaptive_sync = 2;
++		config->handler_context.leftovers.argc = argc - 1;
++		config->handler_context.leftovers.argv = argv + 1;
++		return NULL;
++	}
++
+ 	bool current_value = true;
+ 	if (strcasecmp(argv[0], "toggle") == 0) {
+ 		const char *oc_name = config->handler_context.output_config->name;
+diff --git a/sway/config/output.c b/sway/config/output.c
+index c915a173..5981c658 100644
+--- a/sway/config/output.c
++++ b/sway/config/output.c
+@@ -686,6 +686,7 @@ static bool finalize_output_config(struct output_config *oc, struct sway_output
+ 
+ 	output->max_render_time = oc && oc->max_render_time > 0 ? oc->max_render_time : 0;
+ 	output->allow_tearing = oc && oc->allow_tearing > 0;
++	output->adaptive_sync_fullscreen = oc && oc->adaptive_sync == 2;
+ 	output->hdr = applied->image_description != NULL;
+ 
+ 	return true;
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+index e74aaa50..9fe63340 100644
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -359,6 +359,31 @@ static bool output_can_tear(struct sway_output *output) {
+ 	return false;
+ }
+ 
++// `adaptive_sync fullscreen`: follow whether something is fullscreen here.
++static void output_update_adaptive_sync(struct sway_output *output,
++		struct wlr_output_state *pending) {
++	struct wlr_output *wlr_output = output->wlr_output;
++	struct sway_workspace *workspace = output->current.active_workspace;
++	if (!output->adaptive_sync_fullscreen || !workspace ||
++			!wlr_output->adaptive_sync_supported) {
++		return;
++	}
++
++	bool want = root->fullscreen_global || workspace->current.fullscreen;
++	bool enabled = wlr_output->adaptive_sync_status ==
++		WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED;
++	if (want == enabled) {
++		return;
++	}
++
++	wlr_output_state_set_adaptive_sync_enabled(pending, want);
++	if (!wlr_output_test_state(wlr_output, pending)) {
++		sway_log(SWAY_DEBUG, "Output test failed on '%s', leaving adaptive sync as is",
++			wlr_output->name);
++		pending->committed &= ~WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED;
++	}
++}
++
+ static int output_repaint_timer_handler(void *data) {
+ 	struct sway_output *output = data;
+ 
+@@ -385,6 +410,9 @@ static int output_repaint_timer_handler(void *data) {
+ 		return 0;
+ 	}
+ 
++	// Before tearing: a flip that changes VRR may have to be synced.
++	output_update_adaptive_sync(output, &pending);
++
+ 	if (output_can_tear(output)) {
+ 		pending.tearing_page_flip = true;
+ 
+diff --git a/sway/meson.build b/sway/meson.build
+index ecd2865b..285df8c9 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -12,6 +12,7 @@ sway_sources = files(
+ 	'realtime.c',
+ 	'scene_descriptor.c',
+ 	'server.c',
++	'throttle.c',
+ 	'sway_text_node.c',
+ 	'swaynag.c',
+ 	'xdg_activation_v1.c',
+@@ -101,6 +102,7 @@ sway_sources = files(
+ 	'commands/new_window.c',
+ 	'commands/no_focus.c',
+ 	'commands/nop.c',
++	'commands/max_fps.c',
+ 	'commands/output.c',
+ 	'commands/popup_during_fullscreen.c',
+ 	'commands/primary_selection.c',
+diff --git a/sway/server.c b/sway/server.c
+index 8526b82b..a8627639 100644
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -65,6 +65,7 @@
+ #include "sway/server.h"
+ #include "sway/input/cursor.h"
+ #include "sway/tree/root.h"
++#include "sway/throttle.h"
+ #include "sway/tree/workspace.h"
+ 
+ #if WLR_HAS_XWAYLAND
+@@ -315,6 +316,7 @@ bool server_init(struct sway_server *server) {
+ 		sway_log(SWAY_ERROR, "Failed to create compositor");
+ 		return false;
+ 	}
++	throttle_init();
+ 
+ 	if (!wlr_subcompositor_create(server->wl_display)) {
+ 		sway_log(SWAY_ERROR, "Failed to create subcompositor");
+@@ -734,6 +736,7 @@ void server_fini(struct sway_server *server) {
+ 		wl_list_remove(&server->drm_lease_request.link);
+ 	}
+ #endif
++	throttle_finish();
+ 	wl_list_remove(&server->tearing_control_new_object.link);
+ 	wl_list_remove(&server->xdg_activation_v1_request_activate.link);
+ 	wl_list_remove(&server->xdg_activation_v1_new_token.link);
+diff --git a/sway/sway-output.5.scd b/sway/sway-output.5.scd
+index faf59a1f..512d72bf 100644
+--- a/sway/sway-output.5.scd
++++ b/sway/sway-output.5.scd
+@@ -154,7 +154,10 @@ must be separated by one space. For example:
+ 	This setting only has an effect on Wayland and DRM backends, as support for
+ 	presentation timestamps and predicted output refresh rate is required.
+ 
+-*output* <name> adaptive_sync on|off|toggle
++*output* <name> adaptive_sync on|off|toggle|fullscreen
++	_fullscreen_ enables adaptive sync only while a window on the output is
++	fullscreen.
++
+ 	Enables or disables adaptive synchronization (often referred to as Variable
+ 	Refresh Rate, or by the vendor-specific names FreeSync/G-Sync).
+ 
+diff --git a/sway/sway.5.scd b/sway/sway.5.scd
+index 97a1f656..c0078ef2 100644
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -988,6 +988,11 @@ The default colors are:
+ 	Any mark that starts with an underscore will not be drawn even if
+ 	*show_marks* is yes. The default is _yes_.
+ 
++*max_fps* <fps>
++	Limits the view to this many frames per second while it is unfocused or
++	hidden, including clients that ignore frame callbacks. 0 removes the
++	limit. Use with *for_window*.
++
+ *opacity* [set|plus|minus] <value>
+ 	Adjusts the opacity of the window between 0 (completely transparent) and
+ 	1 (completely opaque). If the operation is omitted, _set_ will be used.

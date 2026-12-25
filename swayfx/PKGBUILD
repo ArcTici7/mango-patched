@@ -46,7 +46,6 @@ prepare() {
     scenefx/types/scene/wlr_scene.c scenefx/types/output/output.c \
     scenefx/include/types/wlr_output.h
   mkdir -p swayfx/subprojects
-  mkdir -p swayfx/subprojects
   ln -sfn "$srcdir/scenefx" swayfx/subprojects/scenefx
   ln -sfn "$srcdir/wlroots" swayfx/subprojects/wlroots
 }

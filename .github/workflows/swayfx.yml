@@ -41,6 +41,7 @@ jobs:
       - name: Build package
         if: steps.check.outputs.build == 'true'
         run: |
+          sed -i 's/-march=native/-march=x86-64-v3/g' /etc/makepkg.conf          
           useradd -m builder
           echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
           chown -R builder:builder swayfx

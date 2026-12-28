@@ -1,6 +1,6 @@
 pkgname=mangowm-patched
-pkgver=0.19.19
-pkgrel=1
+pkgver=0.19.22
+pkgrel=2
 pkgdesc="MangoWM (latest release tag) with unfocused max_fps buffer pacing patch"
 arch=('x86_64')
 url="https://github.com/mangowm/mango"

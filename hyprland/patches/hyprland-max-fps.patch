@@ -183,15 +183,16 @@ index 0000000..a83581c
 +};
 diff --git a/src/protocols/types/BufferThrottle.cpp b/src/protocols/types/BufferThrottle.cpp
 new file mode 100644
-index 0000000..149a242
+index 0000000..0f144df
 --- /dev/null
 +++ b/src/protocols/types/BufferThrottle.cpp
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,170 @@
 +#include "BufferThrottle.hpp"
 +
 +#include "../core/Compositor.hpp"
 +#include "../core/Subcompositor.hpp"
 +#include "../../desktop/state/FocusState.hpp"
++#include "../../event/EventBus.hpp"
 +#include "../../desktop/view/window/Window.hpp"
 +#include "../../workspace/HLWorkspace.hpp"
 +#include "../../managers/eventLoop/EventLoopManager.hpp"
@@ -199,12 +200,12 @@ index 0000000..149a242
 +#include "../../managers/screenshare/ScreenshareManager.hpp"
 +
 +#include <algorithm>
-+#include <utility>
 +
-+// Past this many held states everything is released, to bound memory.
++// Past this many held states the oldest are released early, to bound memory.
 +static constexpr size_t MAX_HELD = 16;
-+// Longest sleep while holding, so focus or workspace changes are noticed soon.
-+static constexpr auto RECHECK = std::chrono::milliseconds(16);
++// Longest sleep while holding. Focus and workspace changes wake the timer; this
++// covers everything else, such as a screen capture starting or a rule reload.
++static constexpr auto RECHECK = std::chrono::milliseconds(100);
 +
 +CBufferThrottle::CBufferThrottle(WP<CWLSurfaceResource> surface) : m_surface(std::move(surface)) {}
 +
@@ -272,28 +273,43 @@ index 0000000..149a242
 +        return;
 +    }
 +
-+    if (m_held.size() >= MAX_HELD) {
-+        m_flush = true;
-+        armTimer(std::chrono::milliseconds(1));
-+        return;
-+    }
-+
 +    m_surface->m_stateQueue.lock(state, LOCK_REASON_MAXFPS);
 +    m_held.emplace_back(state);
++    listenForChanges();
 +
-+    armPaced(*INTERVAL);
++    // over the limit: let the timer release the excess right away
++    if (m_held.size() > MAX_HELD)
++        armTimer(std::chrono::milliseconds(1));
++    else
++        armPaced(*INTERVAL);
++}
++
++// Subscribed on the first hold, so unthrottled surfaces cost nothing.
++void CBufferThrottle::listenForChanges() {
++    if (m_windowListener)
++        return;
++
++    const auto WAKE = [this] {
++        if (!m_held.empty())
++            armTimer(std::chrono::milliseconds(1));
++    };
++
++    m_windowListener    = Event::bus()->m_events.window.active.listen([WAKE](PHLWINDOW, Desktop::eFocusReason) { WAKE(); });
++    m_workspaceListener = Event::bus()->m_events.workspace.active.listen([WAKE](PHLWORKSPACE) { WAKE(); });
 +}
 +
 +void CBufferThrottle::onTimer() {
 +    pruneHeld();
 +
-+    const bool FLUSH = std::exchange(m_flush, false);
++    while (m_held.size() > MAX_HELD && m_surface) {
++        releaseOldest();
++    }
 +
 +    if (m_held.empty())
 +        return;
 +
 +    const auto INTERVAL = interval();
-+    if (!INTERVAL || FLUSH) {
++    if (!INTERVAL) {
 +        releaseAll();
 +        return;
 +    }
@@ -343,13 +359,14 @@ index 0000000..149a242
 +}
 diff --git a/src/protocols/types/BufferThrottle.hpp b/src/protocols/types/BufferThrottle.hpp
 new file mode 100644
-index 0000000..fbf5543
+index 0000000..2b8cfe6
 --- /dev/null
 +++ b/src/protocols/types/BufferThrottle.hpp
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,42 @@
 +#pragma once
 +
 +#include "../../helpers/memory/Memory.hpp"
++#include "../../helpers/signal/Signal.hpp"
 +#include "BufferPacer.hpp"
 +#include "SurfaceState.hpp"
 +#include <deque>
@@ -375,10 +392,12 @@ index 0000000..fbf5543
 +    WP<CWLSurfaceResource>                       m_surface;
 +    std::deque<WP<SSurfaceState>>                m_held; // oldest first
 +    SBufferPacer                                 m_pacer;
-+    bool                                         m_flush = false; // hit the held limit
++    CHyprSignalListener                          m_windowListener;
++    CHyprSignalListener                          m_workspaceListener;
 +    SP<CEventLoopTimer>                          m_timer;
 +
 +    std::optional<SBufferPacer::clock::duration> interval() const;
++    void                                         listenForChanges();
 +    void                                         onTimer();
 +    void                                         releaseOldest();
 +    void                                         releaseAll();

@@ -1,0 +1,40 @@
+# Latest Umbriel release with the max_fps window rule patch.
+# The version comes from ./versions, which the workflow generates.
+source "$(dirname "${BASH_SOURCE[0]}")/versions"
+
+pkgname=umbriel-patched
+pkgver=${UMBRIEL#v}
+pkgrel=${PKGREL}
+pkgdesc="Umbriel Wayland compositor with a max_fps window rule"
+arch=('x86_64')
+url="https://github.com/noctalia-dev/umbriel"
+license=('MIT')
+depends=(
+  bash cairo gcc-libs glib2 glibc jemalloc lcms2 libdisplay-info libdrm libei
+  libglvnd libinput libxcb libxkbcommon mesa pango pixman systemd-libs
+  tomlplusplus wayland wlroots0.20 xcb-util-wm xdg-desktop-portal-umbriel
+  xorg-xwayland
+)
+makedepends=(git meson ninja nlohmann-json wayland-protocols)
+provides=("umbriel=$pkgver")
+conflicts=('umbriel')
+source=("umbriel::git+https://github.com/noctalia-dev/umbriel.git#tag=$UMBRIEL")
+sha256sums=('SKIP')
+
+prepare() {
+  git -C umbriel apply "$startdir/patches/umbriel-max-fps.patch"
+}
+
+build() {
+  # Avoid runner-specific CPU instructions (e.g. AVX-512) from -march=native.
+  export CFLAGS="${CFLAGS//-march=native/} -march=x86-64-v3"
+  export CXXFLAGS="${CXXFLAGS//-march=native/} -march=x86-64-v3"
+
+  arch-meson umbriel build -Dtests=disabled
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 umbriel/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

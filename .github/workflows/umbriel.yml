@@ -1,0 +1,63 @@
+name: Build Patched Umbriel (CachyOS)
+
+on:
+  schedule:
+    - cron: '0 8 */2 * *' # every 2 days at 08:00 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['umbriel/**', '.github/workflows/umbriel.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: umbriel
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: cachyos/cachyos-v3:latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Update container
+        run: pacman -Syu --noconfirm --needed base-devel git github-cli sudo
+
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Check for changes
+        id: check
+        shell: bash
+        env:
+          PKGREL: ${{ github.run_number }}
+        run: |
+          bash umbriel/versions.sh
+          old=$(gh release download umbriel -p build-id -O - 2>/dev/null || true)
+          if [[ "$old" != "$(cat umbriel/build-id)" || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build package
+        if: steps.check.outputs.build == 'true'
+        run: |
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          chown -R builder:builder umbriel
+          cd umbriel
+          sudo -u builder makepkg -s --noconfirm
+          repo-add umbriel-patched.db.tar.gz ./*.pkg.tar.zst
+
+      - name: Publish
+        if: steps.check.outputs.build == 'true'
+        shell: bash
+        run: |
+          cd umbriel
+          gh release view umbriel >/dev/null 2>&1 ||
+            gh release create umbriel --latest=false --title "Umbriel (patched)" --notes "pacman repository"
+          gh release upload umbriel ./*.pkg.tar.zst umbriel-patched.db umbriel-patched.files --clobber
+          # Uploaded last, so a failed publish is retried next run.
+          gh release upload umbriel build-id --clobber

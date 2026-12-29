@@ -1,0 +1,456 @@
+diff --git a/docs/user/window-rules-behavior.md b/docs/user/window-rules-behavior.md
+index 98def35b..54d5699f 100644
+--- a/docs/user/window-rules-behavior.md
++++ b/docs/user/window-rules-behavior.md
+@@ -16,6 +16,7 @@ vrr = "always"
+ | `confine_pointer`         | `false` | Keep the pointer inside the window while it has keyboard focus. See [Games](#games).                                        |
+ | `allow_shortcuts_inhibit` | `true`  | Let the app take over compositor shortcuts. See [Keep compositor shortcuts](#keep-compositor-shortcuts).                    |
+ | `background_render`       | `false` | Keep drawing while hidden. See [Keep drawing while hidden](#keep-drawing-while-hidden).                                     |
++| `max_fps`                 | unset   | Frames per second while unfocused or hidden, including immediate-mode windows. `0` disables.                                 |
+ | `block_capture`           | `false` | Leave the window out of screenshots and recordings. See [Hide a window from screenshots](#hide-a-window-from-screenshots).  |
+ | `focus_on_activate`       | global  | Override `general.focus_on_activate`. See [Focus on activation](#focus-on-activation).                                      |
+ | `windowed_fullscreen`     | `false` | Keep client-requested fullscreen inside the window. See [Fullscreen inside a window](#fullscreen-inside-a-window).          |
+diff --git a/meson.build b/meson.build
+index a385f77b..cfcd878c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -921,6 +921,7 @@ core_sources = files(
+   'src/server/drm_lease.cpp',
+   'src/server/activation.cpp',
+   'src/server/allocator.cpp',
++  'src/server/max_fps_limiter.cpp',
+   'src/server/server.cpp',
+   'src/server/overlays.cpp',
+   'src/server/permissions.cpp',
+diff --git a/src/config/config.h b/src/config/config.h
+index 7ad9e789..7f54a1dc 100644
+--- a/src/config/config.h
++++ b/src/config/config.h
+@@ -592,6 +592,8 @@ namespace umbriel {
+     // Keep a hidden window unsuspended and pace its frame callbacks at its output's refresh rate, for clients whose
+     // non-rendering work stalls without them.
+     std::optional<bool> backgroundRender;
++    // Buffers per second while unfocused or hidden; 0 or unset is unlimited.
++    std::optional<int> maxFps;
+     std::optional<bool> blockCapture;
+     std::optional<VrrMode> vrr;
+     // Overrides the client's tearing-control hint. Omitted follows the hint,
+@@ -697,6 +699,7 @@ namespace umbriel {
+           && touchpadScrollFactor == other.touchpadScrollFactor
+           && allowShortcutsInhibit == other.allowShortcutsInhibit
+           && backgroundRender == other.backgroundRender
++          && maxFps == other.maxFps
+           && blockCapture == other.blockCapture
+           && vrr == other.vrr
+           && allowTearing == other.allowTearing
+@@ -777,6 +780,7 @@ namespace umbriel {
+     std::optional<double> touchpadScrollFactor;
+     std::optional<bool> allowShortcutsInhibit;
+     std::optional<bool> backgroundRender;
++    std::optional<int> maxFps;
+     std::optional<bool> blockCapture;
+     std::optional<VrrMode> vrr;
+     std::optional<bool> allowTearing;
+diff --git a/src/config/fields_rules.cpp b/src/config/fields_rules.cpp
+index 74556059..c15a3edf 100644
+--- a/src/config/fields_rules.cpp
++++ b/src/config/fields_rules.cpp
+@@ -244,6 +244,7 @@ namespace umbriel {
+           real("touchpad_scroll_factor", 0.1, 10.0, &W::touchpadScrollFactor),
+           boolean("allow_shortcuts_inhibit", &W::allowShortcutsInhibit),
+           boolean("background_render", &W::backgroundRender),
++          integer("max_fps", 0, 1000, &W::maxFps),
+           boolean("block_capture", &W::blockCapture),
+           boolean("tearing", &W::allowTearing),
+           boolean("blur", &W::blur),
+diff --git a/src/config/resolve.cpp b/src/config/resolve.cpp
+index 75d1df67..4c0f9d60 100644
+--- a/src/config/resolve.cpp
++++ b/src/config/resolve.cpp
+@@ -392,6 +392,9 @@ namespace umbriel {
+       if (rule.backgroundRender) {
+         resolved.backgroundRender = rule.backgroundRender;
+       }
++      if (rule.maxFps) {
++        resolved.maxFps = rule.maxFps;
++      }
+       if (rule.focusOnActivate) {
+         resolved.focusOnActivate = rule.focusOnActivate;
+       }
+diff --git a/src/server/focus.cpp b/src/server/focus.cpp
+index 23dabfff..4758b3db 100644
+--- a/src/server/focus.cpp
++++ b/src/server/focus.cpp
+@@ -1,3 +1,4 @@
++#include "server/max_fps_limiter.h"
+ #include "server/focus.h"
+ 
+ #include "config/config.h"
+@@ -59,6 +60,9 @@ namespace umbriel {
+     if (view == nullptr || m_server.sessionLocked()) {
+       return;
+     }
++    if (MaxFpsLimiter* limiter = m_server.maxFpsLimiter()) {
++      limiter->update();
++    }
+     // Workspace, MRU and reveal follow the placement root. The actual target decides who takes the keyboard.
+     View* seatTarget = view->inputDelegate();
+     view = view->placementRoot();
+diff --git a/src/server/max_fps_limiter.cpp b/src/server/max_fps_limiter.cpp
+new file mode 100644
+index 00000000..e1d1878a
+--- /dev/null
++++ b/src/server/max_fps_limiter.cpp
+@@ -0,0 +1,214 @@
++#include "server/max_fps_limiter.h"
++
++#include "config/config.h"
++#include "server/focus.h"
++#include "server/server.h"
++#include "view/view.h"
++#include "wlr.h"
++
++#include <algorithm>
++#include <ctime>
++
++namespace umbriel {
++
++  namespace {
++    // At this many held commits the oldest is released early, to bound memory.
++    constexpr int kMaxHeld = 16;
++    // Longest sleep while frames are held. Focus changes wake the timer; this covers everything else.
++    constexpr int64_t kMaxSleepMs = 100;
++
++    int64_t nowNs() {
++      timespec t{};
++      clock_gettime(CLOCK_MONOTONIC, &t);
++      return static_cast<int64_t>(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
++    }
++  } // namespace
++
++  struct MaxFpsLimiter::Surface {
++    MaxFpsLimiter* limiter = nullptr;
++    wlr_surface* surface = nullptr;
++    uint32_t held[kMaxHeld] = {}; // oldest first
++    int count = 0;
++    int64_t due = 0; // when the next buffer is due
++    wl_listener clientCommit{};
++    wl_listener destroy{};
++    wl_list link{};
++    wl_list waitingLink{}; // in m_waiting only while count > 0
++
++    // An eighth of an interval early is allowed, so a client already at the limit is not pushed to the next slot.
++    bool open(int64_t step, int64_t now) {
++      due = std::min(due, now + step); // the limit may have been raised
++      return now >= due - step / 8;
++    }
++
++    // Count from the previous due time so early releases and late timers do not shift the average. The extra
++    // millisecond covers the timer's resolution.
++    void take(int64_t step, int64_t now) {
++      if (due < now - step / 8 - 1'000'000) {
++        due = now; // idle or far behind: no catch-up burst
++      }
++      due += step;
++    }
++  };
++
++  MaxFpsLimiter::MaxFpsLimiter(Server& server, wlr_compositor* compositor) : m_server(server) {
++    wl_list_init(&m_surfaces);
++    wl_list_init(&m_waiting);
++    m_newSurface.notify = onNewSurface;
++    wl_signal_add(&compositor->events.new_surface, &m_newSurface);
++    // Surfaces do not exist yet, so take the loop from the display.
++    m_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.display()), onTimer, this);
++  }
++
++  MaxFpsLimiter::~MaxFpsLimiter() {
++    Surface* entry;
++    Surface* next;
++    wl_list_for_each_safe(entry, next, &m_surfaces, link) { forget(entry); }
++    wl_list_remove(&m_newSurface.link);
++    if (m_timer != nullptr) {
++      wl_event_source_remove(m_timer);
++    }
++  }
++
++  int64_t MaxFpsLimiter::interval(const Surface& entry) const {
++    // Almost everyone has no max_fps rule on almost every commit, so check that before looking the window up.
++    const auto& rules = config().windowRules;
++    if (std::ranges::none_of(rules, [](const WindowRule& rule) { return rule.maxFps.value_or(0) > 0; })) {
++      return 0;
++    }
++    // Synchronized subsurfaces are applied with their parent's commit.
++    const wlr_subsurface* sub = wlr_subsurface_try_from_wlr_surface(entry.surface);
++    if (sub != nullptr && sub->synchronized) {
++      return 0;
++    }
++    wlr_surface* root = wlr_surface_get_root_surface(entry.surface);
++    if (!root->mapped || wlr_xdg_popup_try_from_wlr_surface(root) != nullptr) {
++      return 0;
++    }
++    View* view = View::fromSurface(root);
++    if (view == nullptr || !view->mapped()) {
++      return 0;
++    }
++    const int fps = view->maxFps();
++    if (fps <= 0) {
++      return 0;
++    }
++    if (focusedWindow(m_server) == view && view->onActiveWorkspace()) {
++      return 0;
++    }
++    if (m_server.viewCaptured(*view)) {
++      return 0;
++    }
++    return 1'000'000'000 / fps;
++  }
++
++  void MaxFpsLimiter::releaseOldest(Surface& entry) {
++    const uint32_t seq = entry.held[0];
++    --entry.count;
++    std::copy(entry.held + 1, entry.held + 1 + entry.count, entry.held);
++    if (entry.count == 0) {
++      wl_list_remove(&entry.waitingLink);
++    }
++    wlr_surface_unlock_cached(entry.surface, seq);
++  }
++
++  // Fire at `when`, unless the timer already fires sooner.
++  void MaxFpsLimiter::wakeAt(int64_t when, int64_t now) {
++    if (m_timer == nullptr || (m_wake != 0 && m_wake <= when)) {
++      return;
++    }
++    const int64_t ms = std::clamp<int64_t>((when - now + 999'999) / 1'000'000, 1, kMaxSleepMs);
++    m_wake = now + ms * 1'000'000;
++    wl_event_source_timer_update(m_timer, static_cast<int>(ms));
++  }
++
++  void MaxFpsLimiter::update() {
++    if (wl_list_empty(&m_waiting)) {
++      return;
++    }
++    const int64_t now = nowNs();
++    wakeAt(now, now);
++  }
++
++  int MaxFpsLimiter::onTimer(void* data) {
++    auto* self = static_cast<MaxFpsLimiter*>(data);
++    const int64_t now = nowNs();
++    self->m_wake = 0;
++    Surface* entry;
++    Surface* next;
++    wl_list_for_each_safe(entry, next, &self->m_waiting, waitingLink) {
++      const int64_t step = self->interval(*entry);
++      if (step == 0) {
++        while (entry->count > 0) {
++          releaseOldest(*entry);
++        }
++        continue;
++      }
++      if (entry->open(step, now)) {
++        entry->take(step, now);
++        releaseOldest(*entry);
++      }
++      if (entry->count > 0) {
++        self->wakeAt(entry->due, now);
++      }
++    }
++    return 0;
++  }
++
++  void MaxFpsLimiter::onClientCommit(wl_listener* listener, void* /*data*/) {
++    Surface* entry = wl_container_of(listener, entry, clientCommit);
++    wlr_surface* surface = entry->surface;
++    if ((surface->pending.committed & WLR_SURFACE_STATE_BUFFER) == 0 || surface->pending.buffer == nullptr) {
++      return;
++    }
++    MaxFpsLimiter* self = entry->limiter;
++    const int64_t step = self->interval(*entry);
++    if (step == 0) {
++      self->update();
++      return;
++    }
++    const int64_t now = nowNs();
++    // A client pacing itself passes without delay.
++    if (entry->count == 0 && entry->open(step, now)) {
++      entry->take(step, now);
++      return;
++    }
++    if (entry->count == kMaxHeld) {
++      releaseOldest(*entry);
++    }
++    if (entry->count == 0) {
++      wl_list_insert(&self->m_waiting, &entry->waitingLink);
++    }
++    entry->held[entry->count++] = wlr_surface_lock_pending(surface);
++    self->wakeAt(entry->due, now);
++  }
++
++  void MaxFpsLimiter::forget(Surface* entry) {
++    wl_list_remove(&entry->clientCommit.link);
++    wl_list_remove(&entry->destroy.link);
++    wl_list_remove(&entry->link);
++    if (entry->count > 0) {
++      wl_list_remove(&entry->waitingLink);
++    }
++    delete entry;
++  }
++
++  void MaxFpsLimiter::onSurfaceDestroy(wl_listener* listener, void* /*data*/) {
++    Surface* entry = wl_container_of(listener, entry, destroy);
++    // wlroots frees the held state along with the surface.
++    forget(entry);
++  }
++
++  void MaxFpsLimiter::onNewSurface(wl_listener* listener, void* data) {
++    MaxFpsLimiter* self = wl_container_of(listener, self, m_newSurface);
++    auto* entry = new Surface();
++    entry->limiter = self;
++    entry->surface = static_cast<wlr_surface*>(data);
++    entry->clientCommit.notify = onClientCommit;
++    wl_signal_add(&entry->surface->events.client_commit, &entry->clientCommit);
++    entry->destroy.notify = onSurfaceDestroy;
++    wl_signal_add(&entry->surface->events.destroy, &entry->destroy);
++    wl_list_insert(&self->m_surfaces, &entry->link);
++  }
++
++} // namespace umbriel
+diff --git a/src/server/max_fps_limiter.h b/src/server/max_fps_limiter.h
+new file mode 100644
+index 00000000..004cec64
+--- /dev/null
++++ b/src/server/max_fps_limiter.h
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <wayland-server-core.h>
++
++struct wlr_compositor;
++
++namespace umbriel {
++
++  class Server;
++
++  // Buffer pacing for windows with a `max_fps` window rule.
++  //
++  // While such a window is unfocused or not visible, its commits that carry a buffer are held and released max_fps
++  // times a second. A client that ignores frame callbacks (immediate mode) runs out of buffers and has to wait.
++  class MaxFpsLimiter {
++  public:
++    MaxFpsLimiter(Server& server, wlr_compositor* compositor);
++    ~MaxFpsLimiter();
++
++    MaxFpsLimiter(const MaxFpsLimiter&) = delete;
++    MaxFpsLimiter& operator=(const MaxFpsLimiter&) = delete;
++
++    // Recheck held frames soon, after a focus change. Safe to call while state is partly updated.
++    void update();
++
++  private:
++    struct Surface;
++
++    static void onNewSurface(wl_listener* listener, void* data);
++    static void onClientCommit(wl_listener* listener, void* data);
++    static void onSurfaceDestroy(wl_listener* listener, void* data);
++    static int onTimer(void* data);
++
++    // Minimum nanoseconds between buffers, or 0 for no limit.
++    int64_t interval(const Surface& surface) const;
++    void wakeAt(int64_t when, int64_t now);
++    static void releaseOldest(Surface& surface);
++    static void forget(Surface* surface);
++
++    Server& m_server;
++    wl_listener m_newSurface{};
++    wl_event_source* m_timer = nullptr;
++    int64_t m_wake = 0; // when the timer fires, 0 if disarmed
++    wl_list m_surfaces{};
++    wl_list m_waiting{}; // surfaces with held frames
++  };
++
++} // namespace umbriel
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index f711ba35..e5a46020 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -35,6 +35,7 @@
+ #include "server/drm_lease.h"
+ #include "server/ipc.h"
+ #include "server/keyboards.h"
++#include "server/max_fps_limiter.h"
+ #include "server/output_region_capture_protocol.h"
+ #include "server/overlays.h"
+ #include "server/permissions.h"
+@@ -462,6 +463,7 @@ namespace umbriel {
+       m_syncobjUnmapRelease = std::make_unique<SyncobjUnmapRelease>(m_compositor);
+       m_syncobjSupersededRelease = std::make_unique<SyncobjSupersededRelease>(m_compositor);
+     }
++    m_maxFpsLimiter = std::make_unique<MaxFpsLimiter>(*this, m_compositor);
+     wlr_subcompositor_create(m_display);
+     wlr_data_device_manager_create(m_display);
+     if (wlr_primary_selection_v1_device_manager_create(m_display) == nullptr) {
+@@ -874,6 +876,7 @@ namespace umbriel {
+     m_drmLeaseManager.reset();
+     m_colorManager.reset();
+     m_dmabufImplicitBarrier.reset();
++    m_maxFpsLimiter.reset();
+     m_backgroundEffect.reset();
+     m_syncobjAcquireBarrier.reset();
+     m_syncobjUnmapRelease.reset();
+diff --git a/src/server/server.h b/src/server/server.h
+index 94f79619..71a49054 100644
+--- a/src/server/server.h
++++ b/src/server/server.h
+@@ -131,6 +131,7 @@ namespace umbriel {
+   class ColorManager;
+   struct ColorDescription;
+   class DmabufImplicitBarrier;
++  class MaxFpsLimiter;
+   class BackgroundEffectManager;
+   class SyncobjAcquireBarrier;
+   class SyncobjBufferlessCommit;
+@@ -179,6 +180,7 @@ namespace umbriel {
+ 
+     wl_display* display() const { return m_display; }
+     wlr_compositor* compositor() const { return m_compositor; }
++    MaxFpsLimiter* maxFpsLimiter() const { return m_maxFpsLimiter.get(); }
+     // Null when general.xwayland is off or the Xwayland server could not be created.
+     Xwayland* xwayland() const { return m_xwayland.get(); }
+     EisInput* eisInput() const { return m_eisInput.get(); }
+@@ -642,6 +644,7 @@ namespace umbriel {
+     std::unique_ptr<OutputRegionCaptureProtocol> m_outputRegionCaptureProtocol;
+     std::unique_ptr<ToplevelIconProtocol> m_toplevelIconProtocol;
+     std::unique_ptr<DmabufImplicitBarrier> m_dmabufImplicitBarrier;
++    std::unique_ptr<MaxFpsLimiter> m_maxFpsLimiter;
+     std::unique_ptr<BackgroundEffectManager> m_backgroundEffect;
+     std::unique_ptr<SyncobjBufferlessCommit> m_syncobjBufferlessCommit;
+     std::unique_ptr<SyncobjAcquireBarrier> m_syncobjAcquireBarrier;
+diff --git a/src/view/view.h b/src/view/view.h
+index 73db5918..0c0184ac 100644
+--- a/src/view/view.h
++++ b/src/view/view.h
+@@ -185,6 +185,8 @@ namespace umbriel {
+     // A `background_render` rule applies: while hidden, the window stays unsuspended and gets frame callbacks at its
+     // output's refresh rate.
+     bool backgroundRender() const { return m_backgroundRender; }
++    // The `max_fps` rule, 0 for none.
++    int maxFps();
+     bool onActiveWorkspace() const {
+       return m_attachedTo != nullptr ? m_attachedTo->onActiveWorkspace() : m_onActiveWorkspace;
+     }
+diff --git a/src/view/view_rules.cpp b/src/view/view_rules.cpp
+index c23a386b..d3029881 100644
+--- a/src/view/view_rules.cpp
++++ b/src/view/view_rules.cpp
+@@ -646,6 +646,8 @@ namespace umbriel {
+     };
+   }
+ 
++  int View::maxFps() { return resolvedRules().maxFps.value_or(0); }
++
+   const ResolvedWindowRule& View::resolvedRules() {
+     const std::optional<std::string_view> ruleAppId = ruleText(appId());
+     const std::optional<std::string_view> ruleTitle = ruleText(title());
